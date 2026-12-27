@@ -1,0 +1,111 @@
+name: Mirror upstream
+
+on:
+  schedule:
+    - cron: '37 4 * * *'
+  workflow_dispatch:
+    inputs:
+      verify_only:
+        description: Check the mirror and pinned history without contacting Codeberg
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: autoclicker-master
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    if: github.repository == 'stephenstubbs/autoclicker' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      NIXPKGS: github:NixOS/nixpkgs/a70507a5bf7d2cf17e49402ec3da4471a4d2867d
+      GIT_TERMINAL_PROMPT: '0'
+      GIT_ALLOW_PROTOCOL: https
+      GIT_CONFIG_NOSYSTEM: '1'
+      GIT_CONFIG_GLOBAL: /dev/null
+      GIT_CONFIG_COUNT: '2'
+      GIT_CONFIG_KEY_0: http.followRedirects
+      GIT_CONFIG_VALUE_0: 'false'
+      GIT_CONFIG_KEY_1: core.hooksPath
+      GIT_CONFIG_VALUE_1: /dev/null
+    steps:
+      - name: Refresh the runner package index
+        run: sudo apt-get -q update
+      - name: Install the packaged Nix client
+        run: sudo apt-get -y --no-install-recommends install nix-bin
+      - name: Install pinned Jujutsu
+        run: sudo nix --extra-experimental-features 'nix-command flakes' build --out-link jj "$NIXPKGS#jujutsu"
+      - name: Install pinned Nushell
+        run: sudo nix --extra-experimental-features 'nix-command flakes' build --out-link nu "$NIXPKGS#nushell"
+
+      - name: Verify the public mirror and seed
+        shell: /usr/bin/env ./nu/bin/nu --no-config-file {0}
+        run: |
+          $env.PATH = ($env.PATH | prepend ($env.PWD | path join jj bin))
+          let repo = ($env.RUNNER_TEMP | path join mirror)
+          ^jj git init --no-colocate $repo
+          cd $repo
+          ^jj git remote add origin https://github.com/stephenstubbs/autoclicker.git
+          ^timeout -k 5s 90s jj --ignore-working-copy git fetch --remote origin --branch master
+          let seed = "e3582da18fd974589f6fffb587a74b9955dc42e3"
+          let anchor = (^jj --ignore-working-copy log --no-graph -r $"($seed) & ::master@origin" -T commit_id | str trim)
+          if $anchor != $seed { error make {msg: "Mirror is missing its verified seed"} }
+          ^jj --ignore-working-copy bookmark track master@origin
+          ^jj --ignore-working-copy log --no-graph -r master@origin -T 'commit_id ++ "\n"'
+
+      - name: Check upstream for a safe fast-forward
+        if: ${{ !inputs.verify_only }}
+        id: upstream
+        shell: /usr/bin/env ./nu/bin/nu --no-config-file {0}
+        run: |
+          $env.PATH = ($env.PATH | prepend ($env.PWD | path join jj bin))
+          cd ($env.RUNNER_TEMP | path join mirror)
+          ^jj --ignore-working-copy git remote add upstream https://codeberg.org/Land/autoclicker.git
+          let fetch = (^timeout -k 5s 180s jj --ignore-working-copy git fetch --remote upstream --branch master | complete)
+          if $fetch.exit_code != 0 {
+            error make {msg: "Codeberg fetch failed; master was not changed"}
+          }
+          let old = (^jj --ignore-working-copy log --no-graph -r master@origin -T commit_id | str trim)
+          let new = (^jj --ignore-working-copy log --no-graph -r master@upstream -T commit_id | str trim)
+          if $old !~ '^[a-f0-9]{40}$' or $new !~ '^[a-f0-9]{40}$' {
+            error make {msg: "Expected one commit on each master branch"}
+          }
+          if $old == $new { print $"Already current at ($old)"; exit 0 }
+          let ancestor = (^jj --ignore-working-copy log --no-graph -r 'master@origin & ::master@upstream' -T commit_id | str trim)
+          if $ancestor != $old { error make {msg: "Non-fast-forward upstream; manual review required"} }
+          let workflows = (^jj --ignore-working-copy log --no-graph -r '(master@origin..master@upstream) & files(".github/workflows")' -T commit_id | complete)
+          if $workflows.exit_code != 0 or ($workflows.stdout | is-not-empty) {
+            error make {msg: "Could not confirm a workflow-free update; manual review required"}
+          }
+          ^jj --ignore-working-copy bookmark set master -r $new
+          $"commit=($new)\n" | save --append $env.GITHUB_OUTPUT
+
+      - name: Publish only master
+        if: steps.upstream.outputs.commit != ''
+        shell: /usr/bin/env ./nu/bin/nu --no-config-file {0}
+        env:
+          MIRROR_TOKEN: ${{ github.token }}
+          EXPECTED: ${{ steps.upstream.outputs.commit }}
+        run: |
+          let auth = (["x-access-token" $env.MIRROR_TOKEN] | str join ":" | encode base64)
+          hide-env MIRROR_TOKEN
+          $env.PATH = ($env.PATH | prepend ($env.PWD | path join jj bin))
+          cd ($env.RUNNER_TEMP | path join mirror)
+          let checked = (^jj --ignore-working-copy log --no-graph -r 'master & master@upstream & master@origin::' -T commit_id | str trim)
+          if $checked != $env.EXPECTED { error make {msg: "Unreviewed bookmark target"} }
+          let result = (with-env {
+            GIT_CONFIG_COUNT: "3"
+            GIT_CONFIG_KEY_2: "http.https://github.com/stephenstubbs/autoclicker.git.extraHeader"
+            GIT_CONFIG_VALUE_2: $"AUTHORIZATION: basic ($auth)"
+          } { ^timeout -k 5s 120s jj --ignore-working-copy git push --remote origin --bookmark master | complete })
+          if $result.exit_code != 0 { error make {msg: "Push did not confirm success; inspect master before retrying"} }
+          ^timeout -k 5s 90s jj --ignore-working-copy git fetch --remote origin --branch master
+          let published = (^jj --ignore-working-copy log --no-graph -r master@origin -T commit_id | str trim)
+          if $published != $env.EXPECTED { error make {msg: "Published revision mismatch"} }
+          print $"Published ($published)"
