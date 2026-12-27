@@ -148,8 +148,8 @@ jobs:
           let identity = (^jj --ignore-working-copy config list user | complete)
           if $identity.exit_code != 0 { error make {msg: "Could not inspect runner identity"} }
           if ($identity.stdout | str trim | is-empty) {
-            ^jj --ignore-working-copy config set --repo user.name 'github-actions[bot]'
-            ^jj --ignore-working-copy config set --repo user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            ^jj --ignore-working-copy config set --repo user.name '"github-actions[bot]"'
+            ^jj --ignore-working-copy config set --repo user.email '"41898282+github-actions[bot]@users.noreply.github.com"'
           }
           if $fork == $base {
             print $"fixes already contains master ($base); ($before | length) downstream commits"
