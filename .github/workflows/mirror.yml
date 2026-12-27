@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       verify_only:
-        description: Check the mirror and pinned history without contacting Codeberg
+        description: Validate master and preview the fixes rebase without contacting Codeberg or publishing
         type: boolean
         default: false
 
@@ -109,3 +109,93 @@ jobs:
           let published = (^jj --ignore-working-copy log --no-graph -r master@origin -T commit_id | str trim)
           if $published != $env.EXPECTED { error make {msg: "Published revision mismatch"} }
           print $"Published ($published)"
+
+      - name: Check and rebase fixes
+        id: fixes
+        shell: /usr/bin/env ./nu/bin/nu --no-config-file {0}
+        run: |
+          $env.PATH = ($env.PATH | prepend ($env.PWD | path join jj bin))
+          cd ($env.RUNNER_TEMP | path join mirror)
+          def query [revisions: string, format: string = "commit_id"] {
+            let result = (^jj --ignore-working-copy log --no-graph -r $revisions -T $format | complete)
+            if $result.exit_code != 0 { error make {msg: "Could not verify fixes history"} }
+            $result.stdout | str trim
+          }
+          def stack [] {
+            let invalid = (query '(master@origin..fixes) & (conflicts() | merges() | empty() | files(".github/workflows"))')
+            if ($invalid | is-not-empty) {
+              error make {msg: "Conflicted, merged, empty or workflow-changing fix; resolve manually. No fixes pushed."}
+            }
+            let ids = (query 'master@origin..fixes' 'change_id ++ "\n"' | lines)
+            if ($ids | is-empty) or ($ids | length) != ($ids | uniq | length) {
+              error make {msg: "Missing or ambiguous downstream patch stack"}
+            }
+            $ids
+          }
+          ^timeout -k 5s 90s jj --ignore-working-copy git fetch --remote origin --branch fixes
+          ^jj --ignore-working-copy bookmark track fixes@origin
+          let base = (query master@origin)
+          let old = (query fixes@origin)
+          let fork = (query 'fork_point(master@origin | fixes@origin)')
+          let seed = "e3582da18fd974589f6fffb587a74b9955dc42e3"
+          if ([$base $old $fork] | any {|id| $id !~ '^[a-f0-9]{40}$'}) or (query fixes) != $old or (query $"($seed) & ::($fork)") != $seed {
+            error make {msg: "Expected a single shared mirror base and an unambiguous fixes tip"}
+          }
+          let before = (stack)
+
+          # Set up only an unconfigured ephemeral Actions repository. Never
+          # replace an existing committer identity or change the original authors.
+          let identity = (^jj --ignore-working-copy config list user | complete)
+          if $identity.exit_code != 0 { error make {msg: "Could not inspect runner identity"} }
+          if ($identity.stdout | str trim | is-empty) {
+            ^jj --ignore-working-copy config set --repo user.name 'github-actions[bot]'
+            ^jj --ignore-working-copy config set --repo user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          }
+          if $fork == $base {
+            print $"fixes already contains master ($base); ($before | length) downstream commits"
+            exit 0
+          }
+          let rebase = (^timeout -k 5s 90s jj --ignore-working-copy rebase -r 'master@origin..fixes' -o master@origin | complete)
+          if $rebase.exit_code != 0 { error make {msg: "Rebase failed; fixes was not pushed"} }
+          let new = (query 'fixes & master@origin::')
+          let after = (stack)
+          if $new !~ '^[a-f0-9]{40}$' or $new == $old or $before != $after or (query fixes@origin) != $old {
+            error make {msg: "Rebase failed to preserve the ordered patch stack"}
+          }
+          print $"Rebased ($after | length) fixes from ($fork) onto ($base): ($old) -> ($new)"
+          $"base=($base)\nold=($old)\nnew=($new)\n" | save --append $env.GITHUB_OUTPUT
+
+      - name: Publish rebased fixes with a lease
+        if: ${{ !inputs.verify_only && steps.fixes.outputs.new != '' }}
+        shell: /usr/bin/env ./nu/bin/nu --no-config-file {0}
+        env:
+          MIRROR_TOKEN: ${{ github.token }}
+          BASE: ${{ steps.fixes.outputs.base }}
+          PREVIOUS: ${{ steps.fixes.outputs.old }}
+          EXPECTED: ${{ steps.fixes.outputs.new }}
+        run: |
+          let auth = (["x-access-token" $env.MIRROR_TOKEN] | str join ":" | encode base64)
+          hide-env MIRROR_TOKEN
+          $env.PATH = ($env.PATH | prepend ($env.PWD | path join jj bin))
+          cd ($env.RUNNER_TEMP | path join mirror)
+          # An independent fetch must not refresh the original push lease.
+          ^jj --ignore-working-copy git remote add witness https://github.com/stephenstubbs/autoclicker.git
+          ^timeout -k 5s 90s jj --ignore-working-copy git fetch --remote witness --branch master --branch fixes
+          def check [rev: string, expected: string] {
+            let r = (^jj --ignore-working-copy log --no-graph -r $rev -T commit_id | complete)
+            if $r.exit_code != 0 or ($r.stdout | str trim) != $expected {
+              error make {msg: "Unexpected branch tip; stop and inspect before retrying"}
+            }
+          }
+          check 'fixes@origin & fixes@witness' $env.PREVIOUS
+          check 'master@origin & master@witness' $env.BASE
+          check 'fixes & master@origin::' $env.EXPECTED
+          let result = (with-env {
+            GIT_CONFIG_COUNT: "3"
+            GIT_CONFIG_KEY_2: "http.https://github.com/stephenstubbs/autoclicker.git.extraHeader"
+            GIT_CONFIG_VALUE_2: $"AUTHORIZATION: basic ($auth)"
+          } { ^timeout -k 5s 120s jj --ignore-working-copy git push --remote origin --bookmark fixes | complete })
+          if $result.exit_code != 0 { error make {msg: "Push did not confirm success; inspect fixes before retrying"} }
+          ^timeout -k 5s 90s jj --ignore-working-copy git fetch --remote origin --branch fixes
+          check fixes@origin $env.EXPECTED
+          print $"Published fixes ($env.EXPECTED)"
