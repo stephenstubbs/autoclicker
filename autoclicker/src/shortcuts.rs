@@ -20,12 +20,10 @@ static global_shortcuts: OnceLock<GlobalShortcuts<'_>> = OnceLock::new();
 static global_session: OnceLock<Session<GlobalShortcuts<'_>>> = OnceLock::new();
 
 pub async fn stop_session() -> anyhow::Result<()> {
-	global_session
-		.get()
-		.context("session not inited")?
-		.close()
-		.await
-		.context("could not close session")?;
+	let Some(session) = global_session.get() else {
+		return Ok(());
+	};
+	session.close().await.context("could not close session")?;
 	return Ok(());
 }
 
@@ -52,6 +50,10 @@ pub async fn listen_events<F: Fn()>(func: F) -> anyhow::Result<()> {
 }
 
 pub async fn start_session<W: IsA<gtk::Widget>>(widget: &W) -> anyhow::Result<()> {
+	if global_shortcuts.get().is_some() && global_session.get().is_some() {
+		return Ok(());
+	}
+
 	let root = widget.native().unwrap();
 	let ident = WindowIdentifier::from_native(&root).await;
 	let shortcut = NewShortcut::new("toggle-clicking", "Toggle clicking").preferred_trigger("F6");
@@ -75,8 +77,12 @@ pub async fn start_session<W: IsA<gtk::Widget>>(widget: &W) -> anyhow::Result<()
 			other => anyhow!("{}", other),
 		});
 	}
-	global_shortcuts.set(shortcuts).unwrap();
-	global_session.set(session).unwrap();
+	if global_shortcuts.set(shortcuts).is_err() {
+		return Err(anyhow!("global shortcut session was already initialised"));
+	}
+	if global_session.set(session).is_err() {
+		return Err(anyhow!("global shortcut session was already initialised"));
+	}
 
 	return Ok(());
 }

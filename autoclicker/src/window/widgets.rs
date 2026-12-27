@@ -101,24 +101,32 @@ pub fn start_clicking(window: &ApplicationWindow, config: Arc<Mutex<Config>>) ->
 				};
 
 				if !disable_global_shortcut {
-					crate::shortcuts::start_session(&window).await.unwrap();
-					crate::shortcuts::listen_events(move || {
-						if super::settings().lock().unwrap().client.notification {
-							let not = Notification::new("Autoclicker");
-							if button.label().unwrap() == "Start" {
-								not.set_body(Some("Autoclicker started!"));
-							} else {
-								not.set_body(Some("Autoclicker stopped."));
+					match crate::shortcuts::start_session(&window).await {
+						Ok(()) => {
+							if let Err(e) = crate::shortcuts::listen_events(move || {
+								if super::settings().lock().unwrap().client.notification {
+									let not = Notification::new("Autoclicker");
+									if button.label().unwrap() == "Start" {
+										not.set_body(Some("Autoclicker started!"));
+									} else {
+										not.set_body(Some("Autoclicker stopped."));
+									}
+									window
+										.application()
+										.unwrap()
+										.send_notification(Some("dev.land.Autoclicker"), &not);
+								}
+								events::primary_button(&window, &button, clone.clone());
+							})
+							.await
+							{
+								tracing::warn!("global shortcut listener stopped: {e}");
 							}
-							window
-								.application()
-								.unwrap()
-								.send_notification(Some("dev.land.Autoclicker"), &not);
 						}
-						events::primary_button(&window, &button, clone.clone());
-					})
-					.await
-					.unwrap();
+						Err(e) => {
+							tracing::warn!("global shortcuts unavailable: {e}");
+						}
+					}
 				}
 			}
 		));
