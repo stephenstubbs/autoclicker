@@ -41,12 +41,30 @@ pub struct MouseClick {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct ConfirmResponse {}
+pub struct ConfirmResponse {
+	#[serde(default)]
+	pub task: u64,
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Error {
 	pub msg: String,
 }
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct StatusResponse {
+	pub active: bool,
+	pub kind: Option<String>,
+	pub amount: u64,
+	pub done: u64,
+	pub interval: u64,
+	pub remaining: Option<u64>,
+	pub task: u64,
+	pub keys_held: u64,
+	pub error: Option<String>,
+}
+
+impl Json for StatusResponse {}
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(tag = "type")]

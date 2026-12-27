@@ -1,6 +1,8 @@
 use super::settings;
+use crate::Envelope;
 use anyhow::Context;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::{
 	io::{AsyncReadExt, AsyncWriteExt},
 	net::{UnixListener, UnixStream},
@@ -26,7 +28,7 @@ fn socket_file() -> String {
 		.replace("$id", id.to_string().as_str());
 }
 
-pub async fn listen<F, O>(tx: Sender<Message>, handle_msg: Arc<F>) -> anyhow::Result<()>
+pub async fn listen<F, O>(tx: Sender<Envelope>, handle_msg: Arc<F>, next_task: Arc<AtomicU64>) -> anyhow::Result<()>
 where
 	F: Fn(String) -> O + Send + Sync + 'static,
 	O: Future<Output = anyhow::Result<Message>> + Send,
@@ -44,7 +46,7 @@ where
 	};
 	trace!("binded");
 
-	let func = async |mut stream: UnixStream, tx: Sender<Message>, handler: Arc<F>| -> anyhow::Result<()> {
+	let func = async |mut stream: UnixStream, tx: Sender<Envelope>, handler: Arc<F>, next_task: Arc<AtomicU64>| -> anyhow::Result<()> {
 		let mut msg = String::new();
 		stream
 			.read_to_string(&mut msg)
@@ -53,10 +55,11 @@ where
 
 		match handler(msg).await {
 			Ok(o) => {
-				tx.send(o)
+				let task = next_task.fetch_add(1, Ordering::SeqCst) + 1;
+				tx.send(Envelope { message: o, task: Some(task) })
 					.await
 					.context("could not send event over channel")?;
-				let message = Message::ConfirmResponse(ConfirmResponse {});
+				let message = Message::ConfirmResponse(ConfirmResponse { task });
 				let json = Message::encode(&message)?;
 				stream
 					.write_all(json.as_bytes())
@@ -93,7 +96,7 @@ where
 			}
 			Ok((stream, _)) = listener.accept() => {
 				let tx = tx.clone();
-				tokio::spawn(func(stream, tx, handle_msg.clone()));
+				tokio::spawn(func(stream, tx, handle_msg.clone(), next_task.clone()));
 			}
 		}
 	}

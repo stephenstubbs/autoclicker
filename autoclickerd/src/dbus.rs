@@ -1,10 +1,12 @@
 use anyhow::Context;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc::Sender;
 use tracing::{info, trace};
 use zbus::{connection, interface};
 
+use crate::{Envelope, SharedState};
 use common::prelude::*;
 
 struct Handler<F, O>
@@ -12,8 +14,10 @@ where
 	F: Fn(String) -> O + Send + Sync + 'static,
 	O: Future<Output = anyhow::Result<Message>> + Send + 'static,
 {
-	tx: Sender<Message>,
+	tx: Sender<Envelope>,
 	handler: Arc<F>,
+	state: SharedState,
+	next_task: Arc<AtomicU64>,
 }
 
 impl<F, O> Handler<F, O>
@@ -24,11 +28,12 @@ where
 	async fn func(&self, msg: &str) -> anyhow::Result<String> {
 		match (self.handler)(msg.to_string()).await {
 			Ok(o) => {
+				let task = self.next_task.fetch_add(1, Ordering::SeqCst) + 1;
 				self.tx
-					.send(o)
+					.send(Envelope { message: o, task: Some(task) })
 					.await
 					.context("could not send event over channel")?;
-				let message = Message::ConfirmResponse(ConfirmResponse {});
+				let message = Message::ConfirmResponse(ConfirmResponse { task });
 				let json = Message::encode(&message)?;
 				return Ok(json);
 			}
@@ -54,9 +59,19 @@ where
 			Err(e) => format!("internal error: {e}"),
 		};
 	}
+
+	async fn get_state(&self) -> String {
+		let status = self.state.lock().map(|state| state.status()).unwrap_or_default();
+		return StatusResponse::encode(&status).unwrap_or_else(|e| format!(r#"{{"error":"{e}"}}"#));
+	}
 }
 
-pub async fn listen<F, O>(tx: Sender<Message>, handle_msg: Arc<F>) -> anyhow::Result<()>
+pub async fn listen<F, O>(
+	tx: Sender<Envelope>,
+	handle_msg: Arc<F>,
+	state: SharedState,
+	next_task: Arc<AtomicU64>,
+) -> anyhow::Result<()>
 where
 	F: Fn(String) -> O + Send + Sync + 'static,
 	O: Future<Output = anyhow::Result<Message>> + Send + 'static,
@@ -65,7 +80,12 @@ where
 	let mut int = signal(SignalKind::interrupt()).unwrap();
 	let mut hup = signal(SignalKind::hangup()).unwrap();
 
-	let handler = Handler { tx, handler: handle_msg };
+	let handler = Handler {
+		tx,
+		handler: handle_msg,
+		state,
+		next_task,
+	};
 	let _conn = connection::Builder::session()?
 		.name("dev.land.Autoclicker")?
 		.serve_at("/dev/land/Autoclicker", handler)?
